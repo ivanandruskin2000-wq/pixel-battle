@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Пиксель-батл</title>
+<style>
+  body{margin:0;font-family:system-ui;background:#0f1220;color:#e8eaf6;height:100vh;display:flex;flex-direction:column}
+  header{padding:10px 14px;display:flex;gap:10px;align-items:center;justify-content:space-between;border-bottom:1px solid #2a3155}
+  #join{padding:20px;max-width:320px;margin:40px auto;background:#1b2036;border-radius:14px}
+  #join input{width:100%;padding:8px;margin:6px 0;background:#12162a;border:1px solid #2a3155;color:#fff;border-radius:8px}
+  #join button{width:100%;padding:9px;margin-top:6px;border:none;border-radius:8px;background:#6c5ce7;color:#fff;font-weight:600;cursor:pointer}
+  #game{flex:1;display:none;flex-direction:column}
+  #wrap{flex:1;display:flex;min-height:0}
+  #canvasWrap{flex:1;display:flex;align-items:center;justify-content:center;padding:10px}
+  canvas{image-rendering:pixelated;background:#fff;border-radius:8px;cursor:crosshair;max-width:100%;max-height:100%;touch-action:none}
+  aside{width:260px;border-left:1px solid #2a3155;padding:12px;overflow:auto}
+  .sw{display:grid;grid-template-columns:repeat(8,1fr);gap:4px;margin-bottom:10px}
+  .sw div{aspect-ratio:1/1;border-radius:6px;cursor:pointer;border:2px solid transparent}
+  .sw div.active{border-color:#fff}
+  .row{display:flex;justify-content:space-between;padding:4px 0;font-size:13px}
+  #status{font-size:12px;color:#9aa3c7;padding:6px 14px}
+</style>
+</head>
+<body>
+<header>
+  <h1 style="margin:0;font-size:16px">🧱 Пиксель-батл</h1>
+  <div id="userbar"></div>
+</header>
+
+<div id="join">
+  <h2 style="margin:0 0 10px;font-size:16px">Вход</h2>
+  <input id="name" placeholder="Твоё имя" />
+  <button id="joinBtn">Играть</button>
+  <div id="joinMsg" style="font-size:12px;color:#ff5e57;margin-top:8px"></div>
+</div>
+
+<div id="game">
+  <div id="wrap">
+    <div id="canvasWrap"><canvas id="canvas" width="128" height="128"></canvas></div>
+    <aside>
+      <h3 style="margin:0 0 6px;font-size:12px;color:#9aa3c7">Цвет</h3>
+      <div class="sw" id="swatches"></div>
+      <h3 style="margin:0 0 6px;font-size:12px;color:#9aa3c7">Топ</h3>
+      <div id="top"></div>
+    </aside>
+  </div>
+  <div id="status">Готов</div>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const API = location.origin;
+const PALETTE = ["#000000","#ffffff","#ff5e57","#ffb86b","#ffe66d","#7bed9f","#00d2ff","#6c5ce7",
+  "#e84393","#2ecc71","#3498db","#e67e22","#9b59b6","#1abc9c","#f1c40f","#e74c3c"];
+const SIZE = 128;
+
+let token = localStorage.getItem('token');
+let me = null;
+let color = PALETTE[0];
+let socket = null;
+let gridOwner = [], gridColor = [], areas = {};
+let players = {};
+
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+
+const sw = document.getElementById('swatches');
+PALETTE.forEach(c => {
+  const d = document.createElement('div');
+  d.style.background = c;
+  d.className = c === color ? 'active' : '';
+  d.onclick = () => {
+    color = c;
+    [...sw.children].forEach(x => x.classList.remove('active'));
+    d.classList.add('active');
+  };
+  sw.appendChild(d);
+});
+
+async function api(path, body) {
+  const r = await fetch(API + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'Content-Type': 'application/json', 'x-token': token || '' },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'request failed');
+  return j;
+}
+
+async function onJoined(data) {
+  token = data.token;
+  localStorage.setItem('token', token);
+  me = data;
+  document.getElementById('join').style.display = 'none';
+  document.getElementById('game').style.display = 'flex';
+  document.getElementById('userbar').innerHTML =
+    `<span>${me.name}${me.isAdmin ? ' (админ)' : ''}</span> <button id="logoutBtn" style="margin-left:8px;background:#ff5e57;border:none;color:#fff;padding:6px 10px;border-radius:8px;cursor:pointer">Выйти</button>`;
+  document.getElementById('logoutBtn').onclick = () => {
+    localStorage.removeItem('token');
+    location.reload();
+  };
+  connectSocket();
+}
+
+document.getElementById('joinBtn').onclick = async () => {
+  try {
+    const adminKey = new URLSearchParams(location.search).get('admin') || '';
+    const data = await api('/api/join', {
+      name: document.getElementById('name').value.trim(),
+      adminKey
+    });
+    onJoined(data);
+  } catch (e) { document.getElementById('joinMsg').textContent = e.message; }
+};
+
+function connectSocket() {
+  socket = io(API, { auth: { token } });
+
+  socket.on('init', (state) => {
+    gridOwner = state.gridOwner;
+    gridColor = state.gridColor;
+    areas = state.areas || {};
+    redraw();
+    renderTop();
+    statusEl.textContent = 'Подключено';
+  });
+
+  socket.on('pixel', ({ x, y, owner, color }) => {
+    const prev = gridOwner[y * SIZE + x];
+    if (prev !== null && prev !== owner) areas[prev] = (areas[prev] || 0) - 1;
+    if (prev !== owner) areas[owner] = (areas[owner] || 0) + 1;
+    gridOwner[y * SIZE + x] = owner;
+    gridColor[y * SIZE + x] = color;
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, 1, 1);
+    renderTop();
+  });
+
+  socket.on('clear', () => {
+    gridOwner.fill(null); gridColor.fill(null); areas = {};
+    redraw(); renderTop();
+  });
+
+  socket.on('connect_error', (err) => {
+    statusEl.textContent = 'Ошибка: ' + err.message;
+  });
+}
+
+function renderTop() {
+  const sorted = Object.entries(areas).sort((a, b) => b[1] - a[1]);
+  document.getElementById('top').innerHTML = sorted.map(([owner, count], i) => {
+    const s = players[owner];
+    const name = s ? s.name : '#' + owner.slice(0, 6);
+    return `<div class="row"><span>${i + 1}. ${name}</span><span>${count}</span></div>`;
+  }).join('');
+}
+
+function getPos(e) {
+  const rect = canvas.getBoundingClientRect();
+  const x = Math.floor((e.clientX - rect.left) * SIZE / rect.width);
+  const y = Math.floor((e.clientY - rect.top) * SIZE / rect.height);
+  return { x: Math.max(0, Math.min(SIZE - 1, x)), y: Math.max(0, Math.min(SIZE - 1, y)) };
+}
+
+let drawing = false;
+canvas.addEventListener('pointerdown', e => {
+  drawing = true;
+  const { x, y } = getPos(e);
+  socket.emit('pixel', { x, y, color });
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', e => {
+  if (!drawing) return;
+  const { x, y } = getPos(e);
+  socket.emit('pixel', { x, y, color });
+});
+canvas.addEventListener('pointerup', () => drawing = false);
+canvas.addEventListener('pointercancel', () => drawing = false);
+
+function redraw() {
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, SIZE, SIZE);
+  for (let y = 0; y < SIZE; y++) {
+    for (let x = 0; x < SIZE; x++) {
+      const c = gridColor[y * SIZE + x];
+      if (!c) continue;
+      ctx.fillStyle = c;
+      ctx.fillRect(x, y, 1, 1);
+    }
+  }
+}
+
+(async () => {
+  if (!token) return;
+  try {
+    const data = await api('/api/me');
+    me = { ...data, token };
+    document.getElementById('join').style.display = 'none';
+    document.getElementById('game').style.display = 'flex';
+    document.getElementById('userbar').innerHTML =
+      `<span>${me.name}${me.isAdmin ? ' (админ)' : ''}</span>`;
+    connectSocket();
+  } catch {
+    localStorage.removeItem('token');
+  }
+})();
+</script>
+</body>
+</html>
